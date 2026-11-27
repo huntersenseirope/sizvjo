@@ -1,0 +1,33 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Flight logs stay out of the repository; tests build synthetic ones
+*.tlog
+*.ulg
+examples/*.bin
+
+# Real logs downloaded for validation and the benchmark (third-party data)
+_reallogs/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local Claude Code settings
+.claude/settings.local.json

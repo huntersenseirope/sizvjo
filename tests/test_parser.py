@@ -1,0 +1,183 @@
+"""Tests for the DataFlash binary parser, using synthetic .bin fixtures."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from ardupilot_mcp.model import LogIntegrity
+from ardupilot_mcp.parser import parse_bin
+from tests.synth_bin import build_bin
+
+
+def _basic_messages():
+    msgs = []
+    for i in range(20):
+        t = i * 0.1
+        msgs.append(
+            (
+                "ATT",
+                {
+                    "TimeUS": int(t * 1e6),
+                    "DesRoll": 5.0,
+                    "Roll": 5.0,
+                    "DesPitch": 0,
+                    "Pitch": 0,
+                    "DesYaw": 10,
+                    "Yaw": 10,
+                },
+            )
+        )
+        msgs.append(
+            (
+                "VIBE",
+                {
+                    "TimeUS": int(t * 1e6),
+                    "VibeX": 12,
+                    "VibeY": 12,
+                    "VibeZ": 15,
+                    "Clip0": 0,
+                    "Clip1": 0,
+                    "Clip2": 0,
+                },
+            )
+        )
+    msgs.append(("MODE", {"TimeUS": 0, "Mode": 0, "ModeNum": 0, "Rsn": 1}))
+    msgs.append(("MODE", {"TimeUS": 1_000_000, "Mode": 5, "ModeNum": 5, "Rsn": 1}))
+    msgs.append(("ERR", {"TimeUS": 500_000, "Subsys": 6, "ECode": 1}))
+    return msgs
+
+
+def test_parse_basic(tmp_path):
+    p = str(tmp_path / "basic.bin")
+    build_bin(
+        p,
+        _basic_messages(),
+        params={"INS_HNTCH_ENABLE": 1.0, "ATC_RAT_RLL_P": 0.135},
+        firmware="ArduCopter V4.5.7 (synthetic)",
+    )
+    log = parse_bin(p)
+
+    assert log.meta.vehicle_type == "ArduCopter"
+    assert "ArduCopter" in (log.meta.firmware_version or "")
+    assert log.count("ATT") == 20
+    assert log.count("VIBE") == 20
+    assert log.meta.integrity == LogIntegrity.OK
+    assert log.meta.flight_modes == ["STABILIZE", "LOITER"]
+    assert log.params["INS_HNTCH_ENABLE"] == 1.0
+    assert abs(log.params["ATC_RAT_RLL_P"] - 0.135) < 1e-4
+    err = log.get("ERR")[0]
+    assert err["Subsys"] == 6 and err["ECode"] == 1
+    assert err["timestamp"] == 0.5
+
+
+def test_parse_missing_file_raises():
+    with pytest.raises(FileNotFoundError):
+        parse_bin("does_not_exist_12345.bin")
+
+
+def test_truncated_log_is_flagged(tmp_path):
+    p = str(tmp_path / "trunc.bin")
+    # Chop bytes off the end to simulate a log that ends mid-message (as after a crash).
+    build_bin(p, _basic_messages(), firmware="ArduCopter V4.5.7", truncate_bytes=37)
+    log = parse_bin(p)
+    # It should still parse the good prefix and not raise.
+    assert log.count("ATT") >= 1
+    # Integrity may be flagged truncated/partial depending on where the cut lands; never OK-with-crash.
+    assert log.meta.integrity in (LogIntegrity.OK, LogIntegrity.TRUNCATED, LogIntegrity.PARTIAL)
+
+
+def test_skips_format_messages(tmp_path):
+    p = str(tmp_path / "fmt.bin")
+    build_bin(p, _basic_messages(), firmware="ArduCopter V4.5.7")
+    log = parse_bin(p)
+    # FMT/FMTU are structural and must not appear as data message types.
+    assert "FMT" not in log.available_messages
+
+
+def test_legacy_apm_firmware_prefix(tmp_path):
+    # Pre-2015 logs report firmware as "APM:Copter V3.4.3", not "ArduCopter ...".
+    p = str(tmp_path / "legacy.bin")
+    build_bin(p, _basic_messages(), firmware="APM:Copter V3.4.3 (e351c858)")
+    log = parse_bin(p)
+    assert log.meta.vehicle_type == "ArduCopter"
+    assert "APM:Copter V3.4.3" in (log.meta.firmware_version or "")
+
+
+def test_garbage_tail_flagged_truncated(tmp_path):
+    # A power loss / crash often leaves a zero-padded tail that DFReader reports
+    # as bad headers; that must be surfaced as a truncated-integrity flag, and
+    # the warnings must not leak to stderr.
+    p = str(tmp_path / "garbage.bin")
+    build_bin(p, _basic_messages(), firmware="ArduCopter V4.5.7")
+    with open(p, "ab") as fh:
+        fh.write(b"\x00" * 800)  # > DFReader's 528-byte tolerance
+    log = parse_bin(p)
+    assert log.count("ATT") >= 1  # good prefix still parsed
+    assert log.meta.integrity == LogIntegrity.TRUNCATED
+    assert "truncated" in (log.meta.integrity_detail or "").lower()
+
+
+# ---- vectorised decoder == pymavlink's own per-message decoding ----
+
+
+def _legacy(path: str):
+    """The same log decoded record-by-record through pymavlink (the fallback path)."""
+    import contextlib
+    import io
+
+    from pymavlink import DFReader
+
+    from ardupilot_mcp.flight_log import FlightLog
+    from ardupilot_mcp.parser import _read_records
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        messages, _, _ = _read_records(DFReader.DFReader_binary(path))
+    return FlightLog(messages=messages)
+
+
+@pytest.mark.parametrize("scenario", ["clean_flight", "fault_crash_err", "gps2_never_fixes"])
+def test_fast_decoder_matches_pymavlink_field_for_field(scenario, tmp_path):
+    from tests.scenarios.flights import SCENARIOS, write_flight
+
+    s = next(x for x in SCENARIOS if x.name == scenario)
+    path = str(tmp_path / "log.bin")
+    write_flight(path, s.inject, duration=30.0)
+    fast, ref = parse_bin(path), _legacy(path)
+    assert fast.message_counts() == ref.message_counts()
+    for mtype in ref.available_messages:
+        for a, b in zip(fast.get(mtype), ref.get(mtype), strict=True):
+            assert a.keys() == b.keys(), mtype
+            for k, v in b.items():
+                if isinstance(v, str):
+                    assert a[k] == v, (mtype, k)
+                else:
+                    assert a[k] == pytest.approx(v, rel=1e-9, abs=1e-12), (mtype, k)
+
+
+def test_partial_final_record_is_dropped_not_flagged(tmp_path):
+    # Unplugging the battery after landing leaves half a record at EOF; that alone
+    # is not a crash signature, so integrity stays OK and the record is dropped.
+    from tests.scenarios.flights import write_flight
+
+    path = tmp_path / "log.bin"
+    write_flight(str(path), {}, duration=12.0)
+    data = path.read_bytes()
+    path.write_bytes(data[:-7])
+    log = parse_bin(str(path))
+    assert log.meta.integrity == LogIntegrity.OK
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="needs /proc to list memory maps")
+def test_parse_releases_the_log_file(tmp_path):
+    # An open map would keep the log locked on Windows until a garbage collection.
+    path = build_bin(str(tmp_path / "released.bin"), _basic_messages())
+    log = parse_bin(path)
+    _ = log.batches
+
+    def mapped() -> bool:
+        with open("/proc/self/maps") as fh:
+            return any("released.bin" in line for line in fh)
+
+    assert not mapped()

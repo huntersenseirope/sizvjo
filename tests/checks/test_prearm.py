@@ -1,0 +1,198 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+"""Tests for the startup & pre-arm messages check."""
+
+from __future__ import annotations
+
+from ardupilot_mcp.checks.prearm import StartupMessagesCheck
+from ardupilot_mcp.model import CheckStatus, Severity
+from tests.helpers import make_flight_log
+
+
+def _msg_log(messages):
+    """Build a log with a MSG block from a list of (timeUS, text) pairs."""
+    recs = [{"TimeUS": t, "Message": m} for t, m in messages]
+    return make_flight_log({"MSG": recs})
+
+
+def _statustext_log(messages):
+    recs = [{"TimeUS": t, "Text": m} for t, m in messages]
+    return make_flight_log({"STATUSTEXT": recs})
+
+
+def test_always_runs_even_without_msg():
+    # requires=set() -> never SKIPPED; with no MSG/STATUSTEXT it RAN with no findings.
+    result = StartupMessagesCheck().execute(make_flight_log({}))
+    assert result.status == CheckStatus.RAN
+    assert result.findings == []
+
+
+def test_empty_message_block_no_findings():
+    log = make_flight_log({"MSG": []})
+    assert StartupMessagesCheck().run(log) == []
+
+
+def test_routine_only_log_produces_no_findings():
+    # A typical clean boot: banner, board id, frame, gps, init, alignment.
+    msgs = [
+        (0, "ArduCopter V4.5.7 (2a3dc4b7)"),
+        (1, "ChibiOS: 6a85082c"),
+        (2, "fmuv5 00380021 32325111 37383239"),
+        (3, "Param space used: 1091/5376"),
+        (4, "RCOut: PWM:1-16"),
+        (5, "Frame: QUAD/X"),
+        (6, "GPS 1: detected as u-blox at 230400 baud"),
+        (7, "EKF2 IMU0 initial yaw alignment complete"),
+        (8, "EKF2 IMU0 initialised"),
+    ]
+    assert StartupMessagesCheck().run(_msg_log(msgs)) == []
+
+
+def test_prearm_not_calibrated_is_warn():
+    # Leading routine line at t=0 anchors the rebased clock so the notable
+    # line keeps its 1.0s offset.
+    log = _msg_log([(0, "Frame: QUAD/X"), (1_000_000, "PreArm: Compass not calibrated")])
+    findings = StartupMessagesCheck().run(log)
+    assert len(findings) == 1
+    f = findings[0]
+    assert f.severity == Severity.WARN
+    assert "not calibrated" in f.explanation.lower()
+    assert f.evidence.time_start_s == 1.0
+    assert f.evidence.message_types == ["MSG"]
+
+
+def test_initialised_routine_message_ignored():
+    log = _msg_log([(0, "EKF2 IMU0 initialised")])
+    assert StartupMessagesCheck().run(log) == []
+
+
+def test_ground_mag_anomaly_is_info():
+    log = _msg_log([(0, "Frame: QUAD"), (5_000_000, "EKF2 IMU0 ground mag anomaly, yaw re-aligned")])
+    findings = StartupMessagesCheck().run(log)
+    assert len(findings) == 1
+    f = findings[0]
+    assert f.severity == Severity.INFO
+    assert "ground mag anomaly" in f.explanation.lower()
+    assert f.evidence.time_start_s == 5.0
+
+
+def test_glitch_and_reset_are_info():
+    log = _msg_log([(0, "GPS Glitch"), (1_000_000, "EKF3 IMU0 forced reset")])
+    findings = StartupMessagesCheck().run(log)
+    assert len(findings) == 2
+    assert all(f.severity == Severity.INFO for f in findings)
+
+
+def test_error_and_failed_are_warn():
+    log = _msg_log(
+        [
+            (0, "GPS Glitch or Compass error"),
+            (1_000_000, "PreArm: Logging failed"),
+        ]
+    )
+    findings = StartupMessagesCheck().run(log)
+    sev = {f.severity for f in findings}
+    assert sev == {Severity.WARN}
+    # The GPS-glitch line is a firmware verdict, reported once by the firmware check.
+    assert [f.title for f in findings] == ["Startup warning: PreArm: Logging failed"]
+
+
+def test_dedupe_identical_lines_keeps_earliest_timestamp():
+    log = _msg_log(
+        [
+            (0, "Frame: QUAD"),  # routine anchor at t=0
+            (3_000_000, "PreArm: Need 3D Fix"),
+            (1_000_000, "PreArm: Need 3D Fix"),
+            (5_000_000, "PreArm: Need 3D Fix"),
+        ]
+    )
+    findings = StartupMessagesCheck().run(log)
+    assert len(findings) == 1
+    assert findings[0].evidence.time_start_s == 1.0
+
+
+def test_distinct_imu_lines_are_separate_findings():
+    # Different IMU numbers -> distinct text -> two findings.
+    log = _msg_log(
+        [
+            (0, "EKF2 IMU0 ground mag anomaly, yaw re-aligned"),
+            (1_000_000, "EKF2 IMU1 ground mag anomaly, yaw re-aligned"),
+        ]
+    )
+    findings = StartupMessagesCheck().run(log)
+    assert len(findings) == 2
+
+
+def test_statustext_source_is_read():
+    log = _statustext_log(
+        [
+            (0, "EKF2 IMU0 initialised"),  # routine anchor at t=0
+            (2_000_000, "PreArm: Battery 1 below minimum arming voltage"),
+        ]
+    )
+    findings = StartupMessagesCheck().run(log)
+    assert len(findings) == 1
+    assert findings[0].severity == Severity.WARN
+    assert findings[0].evidence.time_start_s == 2.0
+
+
+def test_board_id_line_is_ignored():
+    # Two+ 8-hex tokens -> board-id line -> routine.
+    log = _msg_log([(0, "PX4v2 00480026 3435510B 38393730 error")])
+    # Even with an 'error' token, the hex board-id rule filters it.
+    assert StartupMessagesCheck().run(log) == []
+
+
+def test_cap_at_six_findings_with_overflow_note():
+    msgs = [(i * 1_000_000, f"PreArm: problem number {i}") for i in range(8)]
+    findings = StartupMessagesCheck().run(_msg_log(msgs))
+    assert len(findings) == 6
+    last = findings[-1]
+    assert last.evidence.samples["notable_messages"] == 8
+    assert last.evidence.samples.get("shown") == 6
+    assert "showing the first" in last.explanation
+
+
+def test_check_is_registered():
+    from ardupilot_mcp.checks import get_check
+
+    assert get_check("prearm") is not None
+
+
+def test_a_message_that_only_mentions_prearm_is_not_a_prearm_failure():
+    # The firmware writes "PreArm: <reason>" (AP_Arming.cpp); a script's own status line that
+    # merely contains the word is not a pre-arm failure.
+    log = make_flight_log(
+        {
+            "MSG": [
+                {"TimeUS": 1_000_000, "Message": "Meteor bridge FINAL: RX48 + prearm 5Hz started"},
+                {"TimeUS": 2_000_000, "Message": "PreArm: Compass not calibrated"},
+            ]
+        }
+    )
+    titles = [f.title for f in StartupMessagesCheck().run(log)]
+    assert any("PreArm: Compass not calibrated" in t for t in titles)
+    assert not any("Meteor" in t for t in titles)
+
+
+def test_prearm_mid_line_is_not_a_prearm_failure():
+    log = make_flight_log({"MSG": [{"TimeUS": 1_000_000, "Message": "Lua: prearm: ok"}]})
+    assert all(f.severity != Severity.WARN for f in StartupMessagesCheck().run(log))
+
+
+def test_arming_failures_are_never_routine_boot_chatter():
+    # "calibrated" and " ready" mark routine lines, but not inside a refusal to arm.
+    texts = [
+        "PreArm: Compass calibrated requires reboot",
+        "PreArm: Accels calibrated requires reboot",
+        "Arm: GPS not ready",
+    ]
+    findings = StartupMessagesCheck().run(_msg_log([(1_000_000 * i, t) for i, t in enumerate(texts, 1)]))
+    assert len(findings) == 3
+    assert {f.severity for f in findings} == {Severity.WARN}
+
+
+def test_an_arm_refusal_is_a_warning():
+    findings = StartupMessagesCheck().run(
+        _msg_log([(1_000_000, "Arm: Battery below minimum arming voltage")])
+    )
+    assert [f.severity for f in findings] == [Severity.WARN]

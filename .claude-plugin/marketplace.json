@@ -1,0 +1,17 @@
+{
+  "name": "ardupilot-tools",
+  "owner": {
+    "name": "Furkan IŞIKAY"
+  },
+  "plugins": [
+    {
+      "name": "ardupilot-mcp",
+      "source": "./",
+      "description": "Diagnose ArduPilot flight logs (.bin and .tlog) over MCP, with a /diagnose command.",
+      "version": "1.0.0",
+      "author": {
+        "name": "Furkan IŞIKAY"
+      }
+    }
+  ]
+}
